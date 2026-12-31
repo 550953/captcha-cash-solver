@@ -68,11 +68,11 @@ def api(path: str, body: dict | None = None) -> dict:
     url = f"{BASE}/{path}"
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "x-init-data": INIT_DATA,
+        "origin": "https://captchacash.top",
     }
-    data = {"initData": INIT_DATA}
-    if body:
-        data.update(body)
+    data = body or {}
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -211,7 +211,9 @@ def add_log(logs: deque, msg: str):
 def main():
     if not INIT_DATA:
         console.print("[red]Ошибка: не задан INIT_DATA[/]")
-        return
+        # Не выходим сразу, чтобы health-check оставался живым
+        while True:
+            time.sleep(60)
 
     start_health_server()
 
@@ -227,13 +229,20 @@ def main():
     task = api("new", {})
     if not task or "id" not in task:
         console.print("[red]Не удалось получить первую задачу. Проверь INIT_DATA[/]")
-        return
+        # Держим процесс живым
+        while True:
+            time.sleep(30)
+            task = api("new", {})
+            if task and "id" in task:
+                console.print("[green]Задача получена, продолжаем...[/]")
+                break
+            console.print("[yellow]Повторная попытка получить задачу...[/]")
 
     with Live(console=console, refresh_per_second=4) as live:
         for current in range(1, TOTAL + 1):
             if not task or "id" not in task:
                 task = api("new", {})
-                if not task:
+                if not task or "id" not in task:
                     time.sleep(2)
                     continue
 
@@ -253,7 +262,7 @@ def main():
             if start_balance is None:
                 start_balance = balance
 
-            if res.get("ok") or res.get("success"):
+            if res.get("ok") or res.get("success") or res.get("correct"):
                 solved += 1
                 earned_now = float(res.get("reward", 0.02))
                 add_log(logs, f"[green]✔ +{earned_now:.2f}₽ | баланс {balance:.2f}₽[/]")
