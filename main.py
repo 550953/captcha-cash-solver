@@ -25,23 +25,29 @@ BASE = "https://captchacash.top/api/captcha"
 INIT_DATA = os.getenv("INIT_DATA", "").strip()
 TARGET_RUB = float(os.getenv("TARGET_RUB", "6900"))
 SLEEP_BEFORE_SOLVE = float(os.getenv("SLEEP_BEFORE_SOLVE", "1.2"))
-TOTAL = int(os.getenv("TOTAL", "20000"))
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", "4"))
-PORT = int(os.getenv("PORT", "10000"))  # Render сам подставит порт
+TOTAL = int(os.getenv("TOTAL", "5000"))
+PORT = int(os.getenv("PORT", "10000"))
 # ==============================
-
-console = Console()
 
 COLOR_MAP = {
     "#d62828": "красный", "#dc2626": "красный", "#ef4444": "красный", "#b91c1c": "красный",
-    "#16a34a": "зелёный", "#22c55e": "зелёный", "#15803d": "зелёный",
-    "#2563eb": "синий", "#3b82f6": "синий", "#1d4ed8": "синий",
-    "#eab308": "жёлтый", "#facc15": "жёлтый", "#ca8a04": "жёлтый",
-    "#9333ea": "фиолетовый", "#a855f7": "фиолетовый",
-    "#ea580c": "оранжевый", "#f97316": "оранжевый",
-    "#000000": "чёрный", "#111827": "чёрный", "#1f2937": "чёрный",
-    "#ffffff": "белый", "#f8fafc": "белый",
+    "#1d4ed8": "синий", "#2563eb": "синий", "#3b82f6": "синий", "#1e40af": "синий",
+    "#15803d": "зелёный", "#16a34a": "зелёный", "#22c55e": "зелёный", "#166534": "зелёный",
+    "#ca8a04": "жёлтый", "#eab308": "жёлтый", "#f59e0b": "жёлтый",
+    "#7c3aed": "фиолетовый", "#9333ea": "фиолетовый", "#a855f7": "фиолетовый",
 }
+
+console = Console()
+LOG_SIZE = 16
+
+s = requests.Session()
+s.headers.update({
+    "x-init-data": INIT_DATA,
+    "origin": "https://captchacash.top",
+    "content-type": "application/json",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+})
+
 
 # ---------- Health Server ----------
 class HealthHandler(BaseHTTPRequestHandler):
@@ -52,7 +58,6 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"ok")
 
     def log_message(self, format, *args):
-        # отключаем спам в логи
         pass
 
 
@@ -63,137 +68,94 @@ def start_health_server():
     console.print(f"[cyan]Health server started on port {PORT}[/]")
 
 
-# ---------- API ----------
-def api(path: str, body: dict | None = None) -> dict:
-    url = f"{BASE}/{path}"
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "x-init-data": INIT_DATA,
-        "origin": "https://captchacash.top",
-    }
-    data = body or {}
-
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            r = requests.post(url, json=data, headers=headers, timeout=15)
-            res = r.json()
-            if "error" in res and "быстро" in str(res.get("error", "")).lower():
-                time.sleep(SLEEP_BEFORE_SOLVE * attempt)
-                continue
-            return res
-        except Exception as e:
-            if attempt == MAX_RETRIES:
-                raise
-            time.sleep(1.5 * attempt)
-    return {}
+def api(path: str, body: dict) -> dict:
+    r = s.post(f"{BASE}/{path}", json=body, timeout=15)
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+    return r.json()
 
 
-# ---------- Парсинг SVG ----------
-def parse_items(svg: str):
-    try:
-        root = ET.fromstring(svg)
-    except Exception:
-        return []
-
+def parse_items(svg: str) -> list[dict]:
+    svg = re.sub(r'\sxmlns="[^"]+"', "", svg)
+    root = ET.fromstring(svg)
     items = []
-    for el in root.iter():
-        tag = el.tag.split("}")[-1].lower()
-        text = (el.text or "").strip()
-        fill = el.get("fill", "").lower()
-        color = COLOR_MAP.get(fill, fill)
 
-        if tag == "text" and text:
-            items.append({"type": "text", "value": text, "color": color})
-        elif tag in ("circle", "ellipse"):
-            items.append({"type": "shape", "value": "круг", "color": color})
-        elif tag == "rect":
-            items.append({"type": "shape", "value": "квадрат", "color": color})
-        elif tag == "polygon":
-            points = el.get("points", "")
-            if points.count(",") >= 5:
-                items.append({"type": "shape", "value": "треугольник", "color": color})
-            else:
-                items.append({"type": "shape", "value": "многоугольник", "color": color})
+    for g in root.findall(".//g"):
+        text_el = g.find("text")
+        if text_el is None or not (text_el.text or "").strip():
+            continue
+        char = text_el.text.strip()
+        x = float(text_el.get("x", 0))
+        shape = None
+        if g.find("circle") is not None:
+            shape = "круг"
+        elif g.find("rect") is not None:
+            shape = "квадрат"
+        elif g.find("polygon") is not None or g.find("path") is not None:
+            shape = "треугольник"
+        fill = (text_el.get("fill") or "").lower()
+        color = COLOR_MAP.get(fill, fill)
+        items.append({"char": char, "x": x, "color": color, "shape": shape})
+
+    if items:
+        items.sort(key=lambda i: i["x"])
+        return items
+
+    for t in root.findall(".//text"):
+        if not (t.text or "").strip():
+            continue
+        char = t.text.strip()
+        x = float(t.get("x", 0))
+        fill = (t.get("fill") or "").lower()
+        color = COLOR_MAP.get(fill, fill)
+        items.append({"char": char, "x": x, "color": color, "shape": None})
+
+    items.sort(key=lambda i: i["x"])
     return items
 
 
-# ---------- Решение ----------
 def solve(task: dict) -> str | None:
-    prompt = task.get("prompt", "").lower()
-    svg = task.get("svg", "")
-    items = parse_items(svg)
+    typ = task.get("type", "")
+    prompt = (task.get("prompt") or "").lower()
+    items = parse_items(task["svg"])
+    if not items:
+        return None
 
-    # Математика
-    if "решите пример" in prompt or "решите" in prompt:
-        expr = re.search(r"(\d+)\s*([+\-*/])\s*(\d+)", prompt)
-        if expr:
-            a, op, b = expr.groups()
-            try:
-                return str(int(eval(f"{a}{op}{b}")))
-            except Exception:
-                return None
+    if typ == "math" or "решите" in prompt or "пример" in prompt:
+        expr = "".join(i["char"] for i in items)
+        if "=" in expr:
+            expr = expr.split("=")[0]
+        expr = expr.replace("×", "*").replace("÷", "/").replace("−", "-")
+        try:
+            if re.fullmatch(r"[\d\+\-\*/\.\(\)\s]+", expr):
+                return str(int(eval(expr)))
+        except Exception:
+            return None
 
-    # Цвет
-    for color_name in ["красные", "зелёные", "синие", "жёлтые", "фиолетовые", "оранжевые", "чёрные", "белые"]:
-        if color_name in prompt:
-            target = color_name.replace("ые", "ый").replace("ие", "ий")
-            result = "".join(
-                i["value"] for i in items
-                if i["type"] == "text" and target in i.get("color", "")
-            )
-            return result or None
+    if "красн" in prompt:
+        return "".join(i["char"] for i in items if "красн" in (i["color"] or ""))
+    if "син" in prompt:
+        return "".join(i["char"] for i in items if "син" in (i["color"] or ""))
+    if "зелён" in prompt or "зелен" in prompt:
+        return "".join(i["char"] for i in items if "зелён" in (i["color"] or "") or "зелен" in (i["color"] or ""))
+    if "жёлт" in prompt or "желт" in prompt:
+        return "".join(i["char"] for i in items if "жёлт" in (i["color"] or "") or "желт" in (i["color"] or ""))
+    if "фиолет" in prompt:
+        return "".join(i["char"] for i in items if "фиолет" in (i["color"] or ""))
 
-    # Фигуры
-    if "треугольников" in prompt or "треугольник" in prompt:
-        result = "".join(i["value"] for i in items if i["type"] == "shape" and "треуголь" in i["value"])
-        return result or None
     if "круг" in prompt:
-        result = "".join(i["value"] for i in items if i["type"] == "shape" and "круг" in i["value"])
-        return result or None
+        return "".join(i["char"] for i in items if i["shape"] == "круг")
+    if "квадрат" in prompt or "прямоуг" in prompt:
+        return "".join(i["char"] for i in items if i["shape"] == "квадрат")
+    if "треугольн" in prompt:
+        return "".join(i["char"] for i in items if i["shape"] == "треугольник")
 
-    # Просто символы с картинки
-    if "символы" in prompt or "картинки" in prompt:
-        result = "".join(i["value"] for i in items if i["type"] == "text")
-        return result or None
-
-    return None
-
-
-# ---------- UI ----------
-def make_layout(logs, solved, failed, balance, current, elapsed, earned, rate, eta):
-    layout = Layout()
-    layout.split_column(
-        Layout(name="header", size=3),
-        Layout(name="body"),
-        Layout(name="footer", size=3),
-    )
-
-    header = Panel(
-        f"[bold cyan]CaptchaCash Solver[/]  |  Баланс: [green]{balance:.2f}₽[/]  |  "
-        f"Успешно: {solved}  |  Ошибок: {failed}",
-        style="bold",
-    )
-    layout["header"].update(header)
-
-    table = Table(show_header=False, expand=True, box=None)
-    for line in list(logs)[-18:]:
-        table.add_row(line)
-    layout["body"].update(Panel(table, title="Логи", border_style="blue"))
-
-    footer = Text.from_markup(
-        f"Скорость: [yellow]{rate:.1f}₽/час[/]  |  "
-        f"Заработано: [green]+{earned:.2f}₽[/]  |  "
-        f"ETA до {TARGET_RUB}₽: [cyan]{eta}[/]  |  "
-        f"Задача: {current}/{TOTAL}"
-    )
-    layout["footer"].update(Panel(footer, style="dim"))
-    return layout
+    return "".join(i["char"] for i in items)
 
 
 def fmt_time(seconds: float) -> str:
-    if seconds <= 0:
-        return "—"
+    if seconds < 60:
+        return f"{seconds:.0f} сек"
     m, s = divmod(int(seconds), 60)
     h, m = divmod(m, 60)
     if h:
@@ -201,79 +163,147 @@ def fmt_time(seconds: float) -> str:
     return f"{m}м {s}с"
 
 
-def add_log(logs: deque, msg: str):
-    logs.append(msg)
-    while len(logs) > 40:
-        logs.popleft()
+def make_layout(logs, solved, failed, balance, current, elapsed, earned, rate_per_hour, eta_str):
+    layout = Layout()
+
+    log_text = Text()
+    for line in logs:
+        log_text.append(line + "\n")
+    history = Panel(log_text, title="История", border_style="cyan", height=LOG_SIZE + 2)
+
+    table = Table(show_header=True, expand=True, box=None)
+    table.add_column("Успешно", style="green", justify="center")
+    table.add_column("Ошибок", style="red", justify="center")
+    table.add_column("Баланс", style="yellow", justify="center")
+    table.add_column("Заработано", style="cyan", justify="center")
+    table.add_column("Время", style="white", justify="center")
+    table.add_column("Скорость", style="magenta", justify="center")
+    table.add_column(f"До {TARGET_RUB}₽", style="bold yellow", justify="center")
+
+    table.add_row(
+        str(solved),
+        str(failed),
+        f"{balance:.2f}₽",
+        f"+{earned:.2f}₽",
+        fmt_time(elapsed),
+        f"{rate_per_hour:.1f}₽/ч",
+        eta_str
+    )
+
+    stats = Panel(table, title="Статистика", border_style="green")
+
+    layout.split_column(
+        Layout(history, name="history"),
+        Layout(stats, name="stats", size=6),
+    )
+    return layout
 
 
-# ---------- Main ----------
-def main():
+def main(total: int = TOTAL):
     if not INIT_DATA:
         console.print("[red]Ошибка: не задан INIT_DATA[/]")
-        # Не выходим сразу, чтобы health-check оставался живым
         while True:
             time.sleep(60)
 
     start_health_server()
 
-    logs = deque(maxlen=40)
-    solved = 0
-    failed = 0
-    start_time = time.time()
-    start_balance = None
+    logs = deque(maxlen=LOG_SIZE)
+    solved = failed = 0
     balance = 0.0
+    start_balance = None
+    current = "запуск..."
+    start_time = time.time()
+
+    def add_log(msg: str):
+        logs.append(msg)
 
     console.print("[bold green]Запуск решателя...[/]")
 
-    task = api("new", {})
-    if not task or "id" not in task:
-        console.print("[red]Не удалось получить первую задачу. Проверь INIT_DATA[/]")
-        # Держим процесс живым
-        while True:
-            time.sleep(30)
+    with Live(console=console, refresh_per_second=8) as live:
+        try:
             task = api("new", {})
-            if task and "id" in task:
-                console.print("[green]Задача получена, продолжаем...[/]")
-                break
-            console.print("[yellow]Повторная попытка получить задачу...[/]")
+        except Exception as e:
+            add_log(f"[red]Не удалось получить первую капчу: {e}[/]")
+            console.print(f"[red]Не удалось получить первую капчу: {e}[/]")
+            # Держим процесс живым
+            while True:
+                time.sleep(30)
+                try:
+                    task = api("new", {})
+                    add_log("[green]Задача получена, продолжаем...[/]")
+                    break
+                except Exception as e2:
+                    add_log(f"[yellow]Повтор: {e2}[/]")
+                    live.update(make_layout(logs, solved, failed, balance, current, 0, 0, 0, "—"))
 
-    with Live(console=console, refresh_per_second=4) as live:
-        for current in range(1, TOTAL + 1):
-            if not task or "id" not in task:
-                task = api("new", {})
-                if not task or "id" not in task:
-                    time.sleep(2)
-                    continue
-
+        i = 0
+        while i < total:
+            i += 1
+            ans = solve(task)
+            typ = task.get("type", "?")
             prompt = task.get("prompt", "")
-            answer = solve(task)
+            current = f"[{i}/{total}] {typ} → {ans}"
 
-            if answer is None:
-                failed += 1
-                add_log(logs, f"[red]❌ не смог решить: {prompt[:60]}[/]")
-                task = api("new", {})
+            add_log(f"[{i}/{total}] {typ:6} | {prompt} → {ans!r}")
+
+            if not ans:
+                add_log("  ⚠ не смог решить")
+                try:
+                    task = api("new", {})
+                except Exception:
+                    break
                 continue
 
             time.sleep(SLEEP_BEFORE_SOLVE)
 
-            res = api("solve", {"id": task["id"], "answer": answer})
-            balance = float(res.get("balance", balance))
-            if start_balance is None:
-                start_balance = balance
+            # --- умная отправка с повтором при "Слишком быстро" ---
+            success = False
+            res = None
+            for attempt in range(4):
+                try:
+                    res = api("solve", {"id": task["id"], "answer": ans, "auto": False})
+                    success = True
+                    break
+                except RuntimeError as e:
+                    err = str(e)
+                    if "Слишком быстро" in err or "400" in err:
+                        wait = 2.0 + attempt * 0.8
+                        add_log(f"  [yellow]Слишком быстро → жду {wait:.1f}с (попытка {attempt+1})[/]")
+                        time.sleep(wait)
+                        continue
+                    else:
+                        add_log(f"  [red]ошибка: {e}[/]")
+                        break
 
-            if res.get("ok") or res.get("success") or res.get("correct"):
+            if not success or res is None:
+                try:
+                    task = api("new", {})
+                except Exception:
+                    break
+                continue
+
+            if res.get("correct"):
                 solved += 1
-                earned_now = float(res.get("reward", 0.02))
-                add_log(logs, f"[green]✔ +{earned_now:.2f}₽ | баланс {balance:.2f}₽[/]")
+                reward = res.get("reward", 0) / 100
+                balance = res.get("balance", 0) / 100
+                if start_balance is None:
+                    start_balance = balance - reward
+                add_log(f"  [green]✅ +{reward:.2f}₽ | баланс {balance:.2f}₽[/]")
             else:
                 failed += 1
-                add_log(logs, f"[red]❌ неверно | баланс {balance:.2f}₽[/]")
+                balance = res.get("balance", 0) / 100
+                add_log(f"  [red]❌ неверно | баланс {balance:.2f}₽[/]")
 
+            # --- расчёты ---
             elapsed = time.time() - start_time
             earned = balance - (start_balance or balance)
             rate_per_hour = (earned / elapsed * 3600) if elapsed > 5 else 0.0
-            eta_str = fmt_time((TARGET_RUB - balance) / rate_per_hour * 3600) if rate_per_hour > 0 else "—"
+
+            if rate_per_hour > 0:
+                need = max(0, TARGET_RUB - balance)
+                eta_str = fmt_time(need / rate_per_hour * 3600)
+            else:
+                eta_str = "—"
 
             live.update(make_layout(
                 logs, solved, failed, balance, current,
@@ -282,10 +312,18 @@ def main():
 
             task = res.get("next") or api("new", {})
 
+    elapsed = time.time() - start_time
+    earned = balance - (start_balance or balance)
+    rate = (earned / elapsed * 3600) if elapsed > 0 else 0
+
+    console.print()
     console.print(Panel.fit(
         f"[bold]Готово[/]\n"
         f"Успешно: {solved}  |  Ошибок: {failed}\n"
-        f"Баланс: {balance:.2f}₽",
+        f"Баланс: {balance:.2f}₽  |  Заработано: +{earned:.2f}₽\n"
+        f"Время: {fmt_time(elapsed)}\n"
+        f"Скорость: {rate:.1f}₽/час\n"
+        f"Прогноз до {TARGET_RUB}₽: {fmt_time((TARGET_RUB - balance) / rate * 3600) if rate > 0 else '—'}",
         border_style="green"
     ))
 
